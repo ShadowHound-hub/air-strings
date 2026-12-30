@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b0d12">
+<title>Air Strings</title>
+<style>
+  :root { --bg:#0b0d12; --panel:rgba(8,10,14,.78); --ink:#e9edf5; --dim:#8a93a6; --accent:#ffd27a; --bone:#ff4d4d; --joint:#7dff6b; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+    font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow:hidden; }
+  #stage { position:fixed; inset:0; display:grid; place-items:center; }
+  canvas { width:100vw; height:100vh; object-fit:contain; display:block; }
+  video { display:none; }
+  #bar { position:fixed; left:12px; top:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button, select { font:inherit; color:var(--ink); background:var(--panel); border:1px solid #2b3242;
+    border-radius:8px; padding:7px 12px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  #hud { position:fixed; right:12px; bottom:12px; width:min(330px,60vw); background:var(--panel);
+    border:1px solid #2b3242; border-radius:8px; padding:8px 10px; font-size:12px; pointer-events:none; }
+  #hud .top { display:flex; justify-content:space-between; color:var(--accent); border-bottom:1px solid #2b3242;
+    padding-bottom:4px; margin-bottom:4px; }
+  #log div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dim); }
+  #log div:last-child { color:var(--ink); }
+  #intro { position:fixed; inset:0; display:grid; place-items:center; background:rgba(5,6,9,.92); padding:20px; }
+  #intro .card { max-width:520px; }
+  #intro h1 { font-size:26px; margin:0 0 6px; color:var(--accent); letter-spacing:.5px; }
+  #intro ol { padding-left:20px; color:#c9d0de; }
+  #intro li { margin:6px 0; }
+  #go { font-size:16px; padding:11px 22px; border-color:var(--accent); color:var(--accent); margin-top:8px; }
+  #err { color:#ff8a8a; margin-top:10px; white-space:pre-wrap; }
+  @media (max-width:700px) {
+    #bar { left:8px; top:8px; gap:6px; } button, select { padding:9px 10px; font-size:13px; }
+    #hud { right:8px; bottom:8px; width:min(240px,62vw); font-size:10px; }
+    #intro h1 { font-size:22px; }
+  }
+  html,body { touch-action:manipulation; -webkit-user-select:none; user-select:none; }
+</style>
+</head>
+<body>
+<div id="stage"><video id="cam" playsinline muted></video><canvas id="view"></canvas></div>
+
+<div id="bar" hidden>
+  <button id="undo" title="Z">Undo string</button>
+  <button id="clear" title="C">Clear all</button>
+  <select id="scale" title="Scale">
+    <option value="pent">Minor pentatonic</option>
+    <option value="major">Major</option>
+    <option value="chrom">Chromatic</option>
+  </select>
+  <button id="bones" title="H">Hide skeleton</button>
+</div>
+
+<div id="hud" hidden>
+  <div class="top"><span>live tracking</span><span id="stats">-- fps</span></div>
+  <div id="log"></div>
+</div>
+
+<div id="intro">
+  <div class="card">
+    <h1>Air Strings</h1>
+    <div>Stretch strings in mid air and pluck them. Needs a webcam and an internet connection (first load fetches the hand-tracking model).</div>
+    <ol>
+      <li><b>Make a string:</b> pinch thumb + index on <b>both</b> hands, pull them apart, then let go. The string stays where you left it.</li>
+      <li><b>Play it:</b> move any fingertip through the string, slow or fast. Sweep across several to strum. Faster = louder.</li>
+      <li><b>Pitch:</b> short string = high note, long string = low note. Up to 8 strings.</li>
+      <li><b>Controls:</b> buttons at the top left (or keys Z undo, C clear, H hide skeleton).</li>
+    </ol>
+    <button id="go">Scripts blocked here - open in Chrome/Safari</button>
+    <div id="err"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+const LIB = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+addEventListener("error", e => { const el = document.getElementById("err"); if (el) el.textContent = "Script error: " + e.message; });
+
+const WASM  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+// ---------- tunables ----------
+const PINCH_ON = 0.28, PINCH_OFF = 0.42;   // thumb-index gap / palm size
+const MIN_LEN = 0.10;                      // min string length (fraction of frame width)
+const MAX_STRINGS = 8;
+const FLICK_MIN = 0.04;                    // min fingertip speed (frame widths / second) - just filters jitter
+const TIPS = [4, 8, 12, 16, 20];
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const SCALES = { pent:[0,3,5,7,10], major:[0,2,4,5,7,9,11], chrom:[0,1,2,3,4,5,6,7,8,9,10,11] };
+const NAMES = ["C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B"];
+const LOW_MIDI = 45, HIGH_MIDI = 81;       // A2 .. A5
+
+const $ = id => document.getElementById(id);
+const video = $("cam"), canvas = $("view"), ctx = canvas.getContext("2d");
+let landmarker, audio, master;
+let strings = [];            // {a:{x,y}, b:{x,y}, midi, amp, phase, born, lastPluck}
+let live = null;             // string currently being stretched
+const hands = new Map();     // key -> {pinch:boolean, tips:[{x,y}], t}
+let nextId = 1, delegateUsed = '?';
+let showBones = true, lastVideoTime = -1, fpsT = performance.now(), fpsN = 0, fps = 0, ms = 0;
+
+// ---------- audio: Karplus-Strong plucked string ----------
+function pluckSound(midi, vel) {
+  if (!audio) return;
+  const sr = audio.sampleRate, f = 440 * Math.pow(2, (midi - 69) / 12);
+  const N = Math.max(2, Math.round(sr / f)), dur = 2.6, len = Math.floor(sr * dur);
+  const buf = audio.createBuffer(1, len, sr), d = buf.getChannelData(0);
+  let prev = 0;
+  for (let i = 0; i < N; i++) {                       // noise burst, softened for gentle plucks
+    const n = Math.random() * 2 - 1;
+    prev = prev + (0.35 + 0.65 * vel) * (n - prev);
+    d[i] = prev;
+  }
+  const decay = 0.9965 - (midi - LOW_MIDI) * 0.00004;
+  for (let i = N; i < len; i++) d[i] = decay * 0.5 * (d[i - N] + d[i > N ? i - N - 1 : 0]);
+  const src = audio.createBufferSource(), g = audio.createGain();
+  src.buffer = buf; g.gain.value = 0.25 + 0.75 * vel;
+  src.connect(g).connect(master); src.start();
+}
+
+// ---------- helpers ----------
+const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+function lenToMidi(lenFrac) {
+  const t = Math.min(1, Math.max(0, (lenFrac - MIN_LEN) / (0.85 - MIN_LEN)));   // 0 short .. 1 long
+  const target = HIGH_MIDI - t * (HIGH_MIDI - LOW_MIDI);
+  const sc = SCALES[$("scale").value]; let best = LOW_MIDI, bd = 1e9;
+  for (let m = LOW_MIDI; m <= HIGH_MIDI; m++) {
+    if (!sc.includes((m - 45 + 120) % 12)) continue;                             // scale rooted on A
+    const e = Math.abs(m - target); if (e < bd) { bd = e; best = m; }
+  }
+  return best;
+}
+const noteName = m => NAMES[m % 12] + (Math.floor(m / 12) - 1);
+function log(msg) {
+  const el = $("log"), row = document.createElement("div");
+  row.textContent = "> " + msg; el.appendChild(row);
+  while (el.children.length > 9) el.removeChild(el.firstChild);
+}
+// where does segment p->q cross a->b ? returns t along a->b, or -1
+function crossAt(p, q, a, b) {
+  const rx = q.x - p.x, ry = q.y - p.y, sx = b.x - a.x, sy = b.y - a.y;
+  const den = rx * sy - ry * sx; if (Math.abs(den) < 1e-9) return -1;
+  const u = ((a.x - p.x) * sy - (a.y - p.y) * sx) / den;
+  const t = ((a.x - p.x) * ry - (a.y - p.y) * rx) / den;
+  return (u >= 0 && u <= 1 && t >= 0.04 && t <= 0.96) ? t : -1;
+}
+
+// ---------- per-frame logic ----------
+function update(result, now) {
+  const W = canvas.width, H = canvas.height, seen = new Set(), pinchPts = [];
+  (result.landmarks || []).forEach((lm, i) => {
+    const pts = lm.map(p => ({ x: (1 - p.x) * W, y: p.y * H }));               // mirrored
+    // match to the nearest hand from recent frames, so a flickering left/right label can't reset it
+    let key = null, bd = 0.35 * W;
+    for (const [k, h] of hands) {
+      if (seen.has(k) || !h.pts) continue;
+      const d = dist(h.pts[9], pts[9]); if (d < bd) { bd = d; key = k; }
+    }
+    if (key === null) key = "hand" + nextId++;
+    seen.add(key);
+    const palm = dist(pts[0], pts[9]) || 1, gap = dist(pts[4], pts[8]) / palm;
+    const st = hands.get(key) || { pinch: false, tips: null, t: now };
+    st.live = true;
+    const was = st.pinch;
+    st.pinch = was ? gap < PINCH_OFF : gap < PINCH_ON;
+    if (st.pinch && !was) log(`pinch, gap ${gap.toFixed(2)}`);
+    if (st.pinch) pinchPts.push({ x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 });
+
+    // plucking: fingertip path since last frame vs every fixed string
+    const dt = Math.max(1, now - st.t) / 1000;
+    if (st.tips && dt < 0.8) {
+      TIPS.forEach((ti, k) => {
+        if (st.pinch && (ti === 4 || ti === 8)) return;                           // pinching fingers don't pluck
+        const p = st.tips[k], q = pts[ti], speed = dist(p, q) / W / dt;
+        if (speed < FLICK_MIN) return;
+        for (const s of strings) {
+          if (now - s.born < 350 || now - s.lastPluck < 120) continue;
+          const t = crossAt(p, q, s.a, s.b); if (t < 0) continue;
+          const vel = Math.min(1, 0.25 + speed / 2.5);
+          s.amp = 6 + 22 * vel; s.at = t; s.lastPluck = now;
+          pluckSound(s.midi, vel);
+          log(`cross ${Math.round(speed * W)} px/s -> play ${noteName(s.midi)}`);
+        }
+      });
+    }
+    st.tips = TIPS.map(ti => pts[ti]); st.t = now; st.pts = pts; hands.set(key, st);
+  });
+  for (const [k, h] of [...hands]) if (!seen.has(k)) { h.live = false; if (now - h.t > 500) hands.delete(k); }
+
+  // creating: two pinches hold a live string; releasing either one fixes it in place
+  if (pinchPts.length >= 2) {
+    const [a, b] = pinchPts;
+    live = { a, b, midi: lenToMidi(dist(a, b) / W) };
+  } else if (live) {
+    if (dist(live.a, live.b) / W >= MIN_LEN) {
+      strings.push({ ...live, amp: 0, at: 0.5, born: now, lastPluck: 0 });
+      if (strings.length > MAX_STRINGS) strings.shift();
+      log(`new string ${noteName(live.midi)}  (${strings.length} total)`);
+    }
+    live = null;
+  }
+}
+
+function drawString(s, now, isLive) {
+  const { a, b } = s, dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy) || 1;
+  const nx = -dy / L, ny = dx / L;
+  let off = 0;
+  if (!isLive && s.amp > 0.2) { off = s.amp * Math.sin(now * 0.09); s.amp *= 0.955; }
+  const at = s.at ?? 0.5;
+  ctx.save();
+  ctx.lineCap = "round";
+  const path = () => { ctx.beginPath(); ctx.moveTo(a.x, a.y);
+    ctx.quadraticCurveTo(a.x + dx * at + nx * off * 2, a.y + dy * at + ny * off * 2, b.x, b.y); ctx.stroke(); };
+  ctx.strokeStyle = isLive ? "rgba(140,200,255,.25)" : "rgba(255,220,140,.28)";
+  ctx.lineWidth = 7 + Math.abs(off) * 0.4; path();                                   // cheap glow
+  ctx.strokeStyle = isLive ? "rgba(190,225,255,.9)" : "rgba(255,244,214,.95)";
+  ctx.lineWidth = isLive ? 1.5 : 2;
+  if (isLive) ctx.setLineDash([8, 6]);
+  path(); ctx.setLineDash([]);
+  ctx.fillStyle = "#fff";
+  for (const p of [a, b]) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 6.283); ctx.fill(); }
+  ctx.font = "600 12px ui-monospace,Menlo,Consolas,monospace"; ctx.textAlign = "center";
+  ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.7)";
+  const tx = a.x + dx * 0.5 + nx * 16, ty = a.y + dy * 0.5 + ny * 16;
+  ctx.strokeText(noteName(s.midi), tx, ty); ctx.fillText(noteName(s.midi), tx, ty);
+  ctx.restore();
+}
+
+function draw(now) {
+  const W = canvas.width, H = canvas.height;
+  ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, W, H); ctx.restore();
+  if (showBones) for (const h of hands.values()) {
+    if (!h.pts || !h.live) continue;
+    ctx.strokeStyle = "#ff4d4d"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); for (const [i, j] of BONES) { ctx.moveTo(h.pts[i].x, h.pts[i].y); ctx.lineTo(h.pts[j].x, h.pts[j].y); } ctx.stroke();
+    ctx.fillStyle = "#7dff6b"; for (const p of h.pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 2.5, 0, 6.283); ctx.fill(); }
+  }
+  for (const s of strings) drawString(s, now, false);
+  if (live) drawString(live, now, true);
+}
+
+function loop() {
+  const now = performance.now();
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    const t0 = performance.now();
+    const result = landmarker.detectForVideo(video, now);
+    ms = performance.now() - t0;
+    update(result, now);
+    fpsN++;
+    if (now - fpsT > 500) { fps = Math.round(fpsN * 1000 / (now - fpsT)); fpsT = now; fpsN = 0;
+      $("stats").textContent = `${delegateUsed} · strings ${strings.length} · ${fps} fps · ${Math.round(ms)} ms`; }
+  }
+  draw(now);
+  requestAnimationFrame(loop);
+}
+
+// ---------- controls ----------
+const undo = () => { if (strings.pop()) log("removed last string"); };
+const clearAll = () => { strings = []; log("cleared"); };
+const toggleBones = () => { showBones = !showBones; $("bones").textContent = showBones ? "Hide skeleton" : "Show skeleton"; };
+$("undo").onclick = undo; $("clear").onclick = clearAll; $("bones").onclick = toggleBones;
+$("scale").onchange = () => { for (const s of strings) s.midi = lenToMidi(dist(s.a, s.b) / canvas.width); };
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === "z") undo(); else if (k === "c") clearAll(); else if (k === "h") toggleBones();
+});
+
+$("go").onclick = async () => {
+  const btn = $("go"), err = $("err"); btn.disabled = true; err.textContent = "";
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error(
+      location.protocol === "https:" || location.hostname === "localhost"
+        ? "this browser gives no camera access to this page (try Chrome or Safari itself, not an in-app viewer)"
+        : "the camera only works on an https:// link. This page was opened as " + location.protocol + " - host it first, or open the file in desktop Chrome");
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    const comp = audio.createDynamicsCompressor(); master = audio.createGain(); master.gain.value = 0.8;
+    master.connect(comp).connect(audio.destination); await audio.resume();
+
+    btn.textContent = "Starting camera…";
+    const stream = await Promise.race([navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, frameRate: 30, facingMode: "user" }, audio: false }),
+      new Promise((_, no) => setTimeout(() => no(new Error("no answer from the camera after 20 s - look for a permission prompt, or the camera is blocked or in use")), 20000))]);
+    video.srcObject = stream; await video.play();
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+
+    btn.textContent = "Loading hand tracker…";
+    const { FilesetResolver, HandLandmarker } = await import(LIB);
+    const files = await FilesetResolver.forVisionTasks(WASM);
+    const make = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+    try { landmarker = await make("GPU"); delegateUsed = "GPU"; } catch { landmarker = await make("CPU"); delegateUsed = "CPU"; }
+
+    $("intro").hidden = true; $("intro").style.display = "none"; $("bar").hidden = false; $("hud").hidden = false;
+    log("ready - pinch both hands and pull apart");
+    loop();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Start camera";
+    err.textContent = "Couldn't start: " + (e?.message || e) +
+      "\nCheck that the webcam is free, camera permission is allowed, and you're online.";
+  }
+};
+$("go").textContent = "Start camera";
+})();
+</script>
+</body>
+</html>
